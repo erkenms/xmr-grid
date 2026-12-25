@@ -46,14 +46,15 @@ class Bitfinex:
     def bid(self):
         return public_bid()
 
-    def usdt(self):
-        """Balance that no open order holds."""
+    def free(self):
+        """USDT and XMR that no open order holds."""
+        free = {"UST": 0.0, "XMR": 0.0}
         for w in self.post("auth/r/wallets"):
-            if w[0] == "exchange" and w[1] == "UST":
+            if w[0] == "exchange" and w[1] in free:
                 if w[4] is None:
                     raise OSError("Bitfinex has not calculated the free balance yet")
-                return w[4]
-        return 0.0
+                free[w[1]] = w[4]
+        return free["UST"], free["XMR"]
 
     def active(self):
         return {o[2]: (o[0], abs(o[6])) for o in self.post(f"auth/r/orders/{SYMBOL}")}
@@ -66,6 +67,12 @@ class Bitfinex:
             first = min(o["cid"] for o in orders if not o["id"])
             rows += self.post(f"auth/r/orders/{SYMBOL}/hist", start=first - 60000, limit=2500)
         return {o[2]: (abs(o[7]) - abs(o[6]), o[17]) for o in rows}
+
+    def traded(self, order):
+        """The same from the trades: the order history goes back only 2 weeks."""
+        rows = self.post(f"auth/r/order/{SYMBOL}:{order['id']}/trades")
+        filled = sum(abs(t[4]) for t in rows)
+        return filled, sum(abs(t[4]) * t[5] for t in rows) / filled if filled else 0
 
     def submit(self, cid, amount, price):
         r = self.post("auth/w/order/submit", type="EXCHANGE LIMIT", symbol=SYMBOL, cid=cid,
@@ -97,8 +104,8 @@ class Paper:
                 if amount < 0:
                     self.s["usdt"] -= amount * price
 
-    def usdt(self):
-        return self.s["usdt"]
+    def free(self):
+        return self.s["usdt"], math.inf
 
     def active(self):
         return {int(c): (int(c), abs(o[0])) for c, o in self.s["orders"].items()}
@@ -139,6 +146,10 @@ class Grid:
     def price(self, level):
         return round5((1 + self.step) ** level)
 
+    def target(self, level):
+        """The level where a lot is sold."""
+        return level + 1
+
     def level_below(self, price):
         k = math.floor(math.log(price) / math.log(1 + self.step)) + 1
         while self.price(k) >= price:
@@ -148,43 +159,50 @@ class Grid:
     def tick(self):
         bid = self.x.bid()
         self.settle()
-        free = self.x.usdt()
+        free, xmr = self.x.free()
         orders, lots = self.s["orders"], self.s["lots"]
+        buys = {o["level"]: o for o in orders if o["side"] == "buy"}
+        sells = {o["level"] for o in orders if o["side"] == "sell"}
 
         for key, lot in lots.items():
-            if not any(o["side"] == "sell" and o["level"] == int(key) for o in orders):
-                price = self.price(int(key) + 1)
-                # Sell what returns the cost. The rest is the profit, in Monero.
-                amount = min(lot["amount"], max(MIN_XMR, lot["cost"] / price))
-                if not self.submit("sell", int(key), amount, price):
-                    break
+            if int(key) in sells:
+                continue
+            price = self.price(self.target(int(key)))
+            # Sell what returns the cost. The rest is the profit, in Monero.
+            amount = min(lot["amount"], max(MIN_XMR, lot["cost"] / price))
+            if amount > xmr + 1e-8:
+                self.log(f"WARNING: {amount:.4f} XMR is needed for a sale at {price}, but only {xmr:.4f} is free")
+            elif self.submit("sell", int(key), amount, price):
+                xmr -= amount
 
-        buys = [o for o in orders if o["side"] == "buy"]
         tied = sum(lot["cost"] for lot in lots.values())
-        in_buys = sum(o["amount"] * o["price"] for o in buys)
+        in_buys = sum(o["amount"] * o["price"] for o in buys.values())
         spend = max(0.0, min(free + in_buys, self.cap - tied))
         size = max((spend + tied) / self.slots, MIN_XMR * bid * 1.05)
+        if spend < size:
+            self.log("WARNING: no USDT left for a buy order" if free + in_buys < size else
+                     "WARNING: MAX_USDT is used: no new buy orders")
 
-        want, level = [], self.level_below(bid)
-        while len(want) < int(spend / size + 1e-9) and self.price(level) > bid * 0.3:
+        want, level, count = set(), self.level_below(bid), int(spend / size + 1e-9)
+        while len(want) < count and self.price(level) > bid * 0.3:
             if str(level) not in lots:
-                want.append(level)
+                want.add(level)
             level -= 1
 
-        for o in buys:
+        for o in buys.values():
             wrong_size = not 0.75 < o["amount"] * o["price"] / size < 1.33
-            if (o["level"] not in want or wrong_size) and o["id"] and not o["partial"] and not o.get("cancelled"):
-                self.x.cancel(o)
-                o["cancelled"] = True
+            if (o["level"] not in want or wrong_size) and o["id"] and not o["partial"] \
+                    and time.time() - o.get("cancelled", 0) > 60:
+                o["cancelled"] = time.time()
+                try:
+                    self.x.cancel(o)
+                except Rejected as e:  # perhaps it was filled a moment ago
+                    self.log(f"not cancelled: buy at {o['price']}: {e}")
         self.save()
 
         room = min(free, spend - in_buys)
-        for level in want:
-            if any(o["level"] == level for o in buys):
-                continue
-            if room < size:
-                break
-            if not self.submit("buy", level, size / self.price(level), self.price(level)):
+        for level in sorted(want - set(buys), reverse=True):
+            if room < size or not self.submit("buy", level, size / self.price(level), self.price(level)):
                 break
             room -= size
 
@@ -221,8 +239,8 @@ class Grid:
                 self.finish(o, *closed[o["cid"]])
             elif o["id"] is None and time.time() * 1000 - o["cid"] > 120000:
                 self.s["orders"].remove(o)  # it never arrived
-            elif o["id"]:
-                self.log(f"order {o['id']} is not in the history yet")
+            elif o["id"] and time.time() - o.setdefault("missing", time.time()) > 600:
+                self.finish(o, *self.x.traded(o))
         self.save()
 
     def finish(self, o, filled, price):
@@ -274,10 +292,16 @@ def public_bid():
 
 
 def log(text):
+    """A warning is also a macOS notification, at most once in 6 hours."""
     if text != log.last:
         print(time.strftime("%Y-%m-%d %H:%M:%S"), text, flush=True)
     log.last = text
-log.last = None
+    kind = text[:30]
+    if text.startswith("WARNING") and sys.platform == "darwin" and time.time() - log.sent.get(kind, 0) > 21600:
+        log.sent[kind] = time.time()
+        subprocess.run(["osascript", "-e", "on run a", "-e", 'display notification (item 1 of a) with title "XMR grid"',
+                        "-e", "end run", text], capture_output=True)
+log.last, log.sent = None, {}
 
 
 def main():
@@ -318,13 +342,16 @@ def main():
             log(f"cancelled: buy at {o['price']}")
         return
 
+    good = time.time()
     log(f"{'LIVE' if live else 'paper'}: step {STEP:.1%}, {grid.slots} levels, at most {MAX_USDT:.0f} USDT")
     while True:
         try:
             grid.tick()
             save()
+            good = time.time()
         except (OSError, ValueError, http.client.HTTPException, Rejected) as e:
-            log(f"problem, will try again: {e}")
+            late = (time.time() - good) / 60
+            log(f"{'WARNING: ' if late > 10 else ''}problem, will try again: {e}")
             time.sleep(20)
         time.sleep(POLL)
 

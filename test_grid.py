@@ -7,7 +7,7 @@ class FakeApi:
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.price, self.usdt, self.xmr = 370.0, 1000.0, 0.0
-        self.open, self.hist, self.next, self.cids = {}, {}, 1, set()
+        self.open, self.hist, self.gone, self.next, self.cids = {}, {}, {}, 1, set()
 
     def fetch(self, url, data=None, headers={}):
         if "/ticker/" in url:
@@ -25,12 +25,17 @@ class FakeApi:
 
     def call(self, path, b):
         if path == "auth/r/wallets":
-            return [["exchange", "UST", self.usdt, 0, self.usdt - self.held(), None, None]]
+            selling = sum(-o[6] for o in self.open.values() if o[6] < 0)
+            return [["exchange", "UST", self.usdt, 0, self.usdt - self.held(), None, None],
+                    ["exchange", "XMR", self.xmr, 0, self.xmr - selling, None, None]]
         if path == "auth/r/orders/tXMRUST":
             return [o[:] for o in self.open.values()]
         if path == "auth/r/orders/tXMRUST/hist":
             return [o[:] for o in self.hist.values()
                     if o[0] in b.get("id", [o[0]]) and o[4] >= b.get("start", 0)]
+        if path.startswith("auth/r/order/tXMRUST:"):
+            o = self.gone[int(path.split(":")[1].split("/")[0])]
+            return [[1, "tXMRUST", 0, o[0], o[7] - o[6], o[16]]] if o[7] != o[6] else []
         if path == "auth/w/order/submit":
             amount, price = float(b["amount"]), float(b["price"])
             assert b["cid"] not in self.cids, "sent twice"
@@ -46,6 +51,8 @@ class FakeApi:
         if path == "auth/w/order/cancel":
             if b["id"] not in self.open:
                 raise G.Rejected("Order not found.")
+            if self.r.random() < 0.05:  # accepted, but nothing happens
+                return [0, "oc-req", None, None, None, None, "SUCCESS", ""]
             self.hist[b["id"]] = self.open.pop(b["id"])
             return [0, "oc-req", None, None, None, None, "SUCCESS", ""]
         raise AssertionError(path)
@@ -77,7 +84,13 @@ class Test(unittest.TestCase):
                     state = json.loads(disk[0])
                     def save(): disk[0] = json.dumps(state)
                     grid = G.Grid(G.Bitfinex(), state, save, cap=900, log=lambda t: None)
-                if n < 690:
+                if n in (200, 400):  # off for 3 weeks: the history is lost
+                    if all(o["id"] for o in state["orders"]):
+                        api.move()
+                        api.gone.update(api.hist)
+                        api.hist.clear()
+                        clock[0] += 21 * 86400
+                if n < 670:
                     api.move()
                 else:
                     api.r.random = lambda: 0.99  # no more failures: settle
