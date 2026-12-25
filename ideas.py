@@ -1,8 +1,19 @@
-"""Strategy ideas against the current grid. Choose with 2021-2024 only."""
+"""Strategy ideas against the current grid. Choose with 2021-2024 only.
+
+2026-12-25: none was accepted. "chosen" (cover from the volatility) won in 2023,
+2024 and 2025, lost in 2021, 2022 and 2026, and was equal over all six years.
+2025 and 2026 are now seen: they can not be used as an unseen check again."""
 import functools, json, math, sys
 import backtest as B
 
 DAY = 86400000
+
+
+def cover(closes):
+    """The drop to cover, from hourly closes."""
+    moves = [math.log(b / a) ** 2 for a, b in zip(closes, closes[1:])]
+    v = math.sqrt(sum(moves) / len(moves) * 24 * 90)
+    return min(0.8, max(0.2, 1 - math.exp(-v)))
 
 
 class Later(B.grid.Grid):
@@ -61,12 +72,31 @@ def volatility(candles, days_ahead=30, n=14, low=0.2, high=0.8):
     return B.run(candles, daily=daily)
 
 
+def chosen(candles, fee=0.0, **k):
+    """Volatility of 30 days, from hourly closes, scaled to 90 days."""
+    closes, hour = [], None
+    table = {}
+    for c in candles:
+        h = c[0] // 3600000
+        if h != hour:
+            if closes:
+                table[h] = len(closes)
+            closes.append(c[2])
+            hour = h
+        closes[-1] = c[2]
+    def daily(g, t):
+        n = table.get(t // 3600000, 0)
+        if n >= 72:
+            g.set_cover(cover(closes[max(0, n - 720):n]))
+    return B.run(candles, daily=daily, fee=fee, **k)
+
+
 def forecast(candles, model, days_ahead=60, low=0.2, high=0.8, fee=0.0):
     """The same rule with a volatility from forecast.py: last, linear or trees."""
     column = ("last", "linear", "trees").index(model)
     table = json.load(open(f"{B.prices.HERE}/data/forecast.json"))
     def daily(g, t):
-        row = table.get(str(t // DAY * DAY))
+        row = table.get(str(int(t // DAY * DAY)))
         if row:
             v = math.exp(row[column]) * math.sqrt(24 * days_ahead)
             cover = min(high, max(low, 1 - math.exp(-v)))
@@ -93,7 +123,13 @@ SETS = {
                                          for d in (15, 30, 60) for n in (7, 30)}},
     "wide": {"current": static, **{f"vol {d}d of {n}": p(volatility, days_ahead=d, n=n)
                                    for d in (60, 90, 120) for n in (30, 60)}},
-    "ml": {"current": static, **{f"{m} {d}d": p(forecast, model=m, days_ahead=d)
+    "chosen": {"current": static, "vol 90d of 30": p(volatility, days_ahead=90, n=30), "chosen": chosen,
+               "current, fee 0.1%": p(static, fee=.001), "chosen, fee 0.1%": p(chosen, fee=.001)},
+    "final": {"current": static, "chosen": chosen, "trees 90d": p(forecast, model="trees", days_ahead=90),
+              "current, fee 0.1%": p(static, fee=.001), "chosen, fee 0.1%": p(chosen, fee=.001),
+              "current, 290 only": p(static, start=290.0, add=0.0),
+              "chosen, 290 only": p(chosen, start=290.0, add=0.0)},
+    "ml": {"current": static, "chosen": chosen, **{f"{m} {d}d": p(forecast, model=m, days_ahead=d)
                                  for d in (60, 90) for m in ("last", "linear", "trees")}},
     "trend": {"current": static, **{f"trend {n}d up {u}": p(trend, n=n, up=u)
                                     for n in (20, 50, 100) for u in (3, 10)}},

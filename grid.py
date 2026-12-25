@@ -136,12 +136,15 @@ class Grid:
     def __init__(self, exchange, state, save, step=STEP, cover=COVER, cap=MAX_USDT, log=print):
         self.x, self.s, self.save, self.log = exchange, state, save, log
         self.step, self.cap = step, cap
-        self.slots = math.ceil(-math.log(1 - cover) / math.log(1 + step))
+        self.set_cover(cover)
         for k, v in (("orders", []), ("lots", {}), ("kept", 0.0), ("sales", 0), ("cid", 0), ("step", step)):
             state.setdefault(k, v)
         if state["step"] != step and (state["lots"] or state["orders"]):
             raise SystemExit("STEP changed while lots or orders are open: set it back.")
         state["step"] = step
+
+    def set_cover(self, cover):
+        self.slots = math.ceil(-math.log(1 - cover) / math.log(1 + self.step))
 
     def price(self, level):
         return round5((1 + self.step) ** level)
