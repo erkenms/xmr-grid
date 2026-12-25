@@ -1,0 +1,4 @@
+*.json
+*.lock
+*.new
+__pycache__/
